@@ -57,9 +57,9 @@ impl std::str::FromStr for SessionStoreBackend {
             "memory" => Ok(SessionStoreBackend::Memory),
             "redis" | "valkey" => Ok(SessionStoreBackend::Redis),
             "file" => Ok(SessionStoreBackend::File),
-            "sqlite" => todo!("P73 F4: parse the sqlite backend value"),
+            "sqlite" => Ok(SessionStoreBackend::Sqlite),
             other => Err(ConfigError::Validation(format!(
-                "unknown session store backend '{other}' (expected 'memory', 'redis', or 'file')"
+                "unknown session store backend '{other}' (expected 'memory', 'redis', 'file', or 'sqlite')"
             ))),
         }
     }
@@ -75,7 +75,7 @@ pub enum SessionStoreConfig {
     Redis(RedisSessionStoreConfig),
     /// Restart-durable approvals under a root directory.
     File(FileSessionStoreConfig),
-    /// Restart-durable session journals over a database file.
+    /// SQLite-backed session journals.
     Sqlite(SqliteSessionStoreConfig),
 }
 
@@ -120,7 +120,7 @@ impl SessionStoreConfig {
     /// `AURA_SESSION_STORE*` environment variables, defaulting to in-memory
     /// when unset. Backend-specific vars are only read (and only required)
     /// when their backend is selected: the URL for `redis`, the path for
-    /// `file`.
+    /// `file`, and the database path for `sqlite`.
     pub fn from_env() -> Result<Self, ConfigError> {
         let backend = env_var("AURA_SESSION_STORE")
             .map(|raw| raw.parse())
@@ -130,9 +130,7 @@ impl SessionStoreConfig {
             SessionStoreBackend::Memory => Ok(Self::Memory),
             SessionStoreBackend::Redis => Ok(Self::Redis(RedisSessionStoreConfig::from_env()?)),
             SessionStoreBackend::File => Ok(Self::File(FileSessionStoreConfig::from_env()?)),
-            SessionStoreBackend::Sqlite => {
-                todo!("P73 F4: read the required SQLite path from the environment")
-            }
+            SessionStoreBackend::Sqlite => Ok(Self::Sqlite(SqliteSessionStoreConfig::from_env()?)),
         }
     }
 
@@ -196,10 +194,14 @@ impl FileSessionStoreConfig {
 
 impl SqliteSessionStoreConfig {
     /// Read the SQLite database path from the environment. The path is
-    /// required.
-    #[expect(dead_code, reason = "todo!() body; filled by P73 (F4)")]
+    /// required; `:memory:` selects a volatile database.
     fn from_env() -> Result<Self, ConfigError> {
-        todo!("P73 F4: read AURA_SESSION_STORE_SQLITE_PATH, required")
+        let path = env_var("AURA_SESSION_STORE_SQLITE_PATH").ok_or_else(|| {
+            ConfigError::Validation(
+                "AURA_SESSION_STORE=sqlite requires AURA_SESSION_STORE_SQLITE_PATH".to_string(),
+            )
+        })?;
+        Ok(Self { path })
     }
 }
 
