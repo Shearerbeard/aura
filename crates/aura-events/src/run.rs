@@ -76,7 +76,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::agent::AgentEvent;
-use crate::{nonempty_string_newtype, RunId, SequenceNumber, SessionId, Timestamp, TokenUsage};
+use crate::{
+    nonempty_string_newtype, RunId, SequenceNumber, SessionId, Timestamp, TokenUsage, ToolCallId,
+};
 
 nonempty_string_newtype! {
     /// Identifier for one observer of a session, unique among its observers.
@@ -86,6 +88,12 @@ nonempty_string_newtype! {
 nonempty_string_newtype! {
     /// Locates a parked run's checkpoint, as the park machinery names it.
     CheckpointRef
+}
+
+nonempty_string_newtype! {
+    /// Identifier for one inference attempt: a run's committed selection
+    /// of one model call.
+    AttemptId
 }
 
 /// What an observer's subscription does to the live run's lifetime.
@@ -198,6 +206,20 @@ impl std::fmt::Display for CancelCause {
     }
 }
 
+/// What authorizes one tool call's execution.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "authority", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ToolCallAuthority {
+    /// The call matched no approval gate.
+    Ungated,
+    /// The approval decision that released the call.
+    Approval { decision_id: String },
+    /// A value this version of the crate does not know.
+    #[serde(other, skip_serializing)]
+    Unknown,
+}
+
 /// What happened to a session's run, or to the session itself, as distinct
 /// from what its agent did.
 ///
@@ -240,6 +262,27 @@ pub enum LifecycleEvent {
 
     LivenessDecided {
         policy: LivenessPolicy,
+    },
+
+    /// The run selected one model call to make: which attempt, under which
+    /// model and settings, over which context.
+    ModelCallSelected {
+        attempt: AttemptId,
+        model: String,
+        /// The call's effective provider settings, carrying no credentials.
+        config: serde_json::Value,
+        /// The session positions of the inputs the call consumes.
+        inputs: Vec<SequenceNumber>,
+        /// The newest session position the call commits against.
+        context_cut: SequenceNumber,
+    },
+
+    /// The run committed one tool call to execute, naming what authorizes
+    /// it.
+    ToolCallAuthorized {
+        tool_call_id: ToolCallId,
+        #[serde(flatten)]
+        authority: ToolCallAuthority,
     },
 
     /// The run stopped resumable.
