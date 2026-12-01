@@ -96,6 +96,12 @@ nonempty_string_newtype! {
     AttemptId
 }
 
+nonempty_string_newtype! {
+    /// Identifier for one approval decision, as the approval wire
+    /// payloads name it.
+    DecisionId
+}
+
 /// What an observer's subscription does to the live run's lifetime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -206,6 +212,124 @@ impl std::fmt::Display for CancelCause {
     }
 }
 
+/// A consumed input position beyond the observed cut: a selection that
+/// states evidence the run had not observed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputPastCut {
+    /// The consumed position beyond the cut.
+    pub input: SequenceNumber,
+    /// The observed cut the position exceeded.
+    pub cut: SequenceNumber,
+}
+
+impl std::fmt::Display for InputPastCut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "input {} is past the observed cut {}",
+            self.input, self.cut
+        )
+    }
+}
+
+impl std::error::Error for InputPastCut {}
+
+/// One committed model-call selection: which attempt, under which model
+/// and settings, over which session positions, committing against the
+/// observed cut. Every consumed input sits at or before that cut; a fact
+/// of this type never states evidence the run had not observed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(try_from = "UncheckedModelCallSelected")]
+pub struct ModelCallSelected {
+    attempt: AttemptId,
+    model: String,
+    config: serde_json::Value,
+    inputs: Vec<SequenceNumber>,
+    context_cut: SequenceNumber,
+}
+
+/// The fact's wire shape: every field as it serializes, with the
+/// consumed-inputs invariant left unchecked.
+#[derive(Deserialize)]
+struct UncheckedModelCallSelected {
+    attempt: AttemptId,
+    model: String,
+    config: serde_json::Value,
+    inputs: Vec<SequenceNumber>,
+    context_cut: SequenceNumber,
+}
+
+impl TryFrom<UncheckedModelCallSelected> for ModelCallSelected {
+    type Error = InputPastCut;
+
+    /// A stored fact that violates the invariant is undecodable, never
+    /// read back as a selection.
+    fn try_from(unchecked: UncheckedModelCallSelected) -> Result<Self, Self::Error> {
+        Self::new(
+            unchecked.attempt,
+            unchecked.model,
+            unchecked.config,
+            unchecked.inputs,
+            unchecked.context_cut,
+        )
+    }
+}
+
+impl ModelCallSelected {
+    /// The attempt this selection committed.
+    pub fn attempt(&self) -> &AttemptId {
+        &self.attempt
+    }
+
+    /// The model the call commits against.
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// The call's effective provider settings, carrying no credentials.
+    pub fn config(&self) -> &serde_json::Value {
+        &self.config
+    }
+
+    /// The session positions of the inputs the call consumes.
+    pub fn inputs(&self) -> &[SequenceNumber] {
+        &self.inputs
+    }
+
+    /// The newest session position the call commits against.
+    pub fn context_cut(&self) -> SequenceNumber {
+        self.context_cut
+    }
+
+    /// One committed model-call selection. The cut is the session's
+    /// observed head at commit, so a consumed position beyond it is
+    /// refused: the call cannot commit against evidence it has not
+    /// observed. Whether that cut still matches the session's head at
+    /// dispatch time is the dispatcher's comparison, not this
+    /// constructor's.
+    pub fn new(
+        attempt: AttemptId,
+        model: String,
+        config: serde_json::Value,
+        inputs: Vec<SequenceNumber>,
+        context_cut: SequenceNumber,
+    ) -> Result<Self, InputPastCut> {
+        if let Some(input) = inputs.iter().copied().find(|&input| input > context_cut) {
+            return Err(InputPastCut {
+                input,
+                cut: context_cut,
+            });
+        }
+        Ok(Self {
+            attempt,
+            model,
+            config,
+            inputs,
+            context_cut,
+        })
+    }
+}
+
 /// What authorizes one tool call's execution.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "authority", rename_all = "snake_case")]
@@ -214,7 +338,7 @@ pub enum ToolCallAuthority {
     /// The call matched no approval gate.
     Ungated,
     /// The approval decision that released the call.
-    Approval { decision_id: String },
+    Approval { decision_id: DecisionId },
     /// A value this version of the crate does not know.
     #[serde(other, skip_serializing)]
     Unknown,
@@ -266,16 +390,7 @@ pub enum LifecycleEvent {
 
     /// The run selected one model call to make: which attempt, under which
     /// model and settings, over which context.
-    ModelCallSelected {
-        attempt: AttemptId,
-        model: String,
-        /// The call's effective provider settings, carrying no credentials.
-        config: serde_json::Value,
-        /// The session positions of the inputs the call consumes.
-        inputs: Vec<SequenceNumber>,
-        /// The newest session position the call commits against.
-        context_cut: SequenceNumber,
-    },
+    ModelCallSelected(ModelCallSelected),
 
     /// The run committed one tool call to execute, naming what authorizes
     /// it.
