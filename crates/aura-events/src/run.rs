@@ -76,7 +76,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::agent::AgentEvent;
-use crate::{nonempty_string_newtype, RunId, SequenceNumber, SessionId, Timestamp, TokenUsage};
+use crate::{
+    nonempty_string_newtype, RunId, SequenceNumber, SessionId, Timestamp, TokenUsage, ToolCallId,
+};
 
 nonempty_string_newtype! {
     /// Identifier for one observer of a session, unique among its observers.
@@ -86,6 +88,24 @@ nonempty_string_newtype! {
 nonempty_string_newtype! {
     /// Locates a parked run's checkpoint, as the park machinery names it.
     CheckpointRef
+}
+
+nonempty_string_newtype! {
+    /// Identifier for one inference attempt: a run's committed selection
+    /// of one model call.
+    AttemptId
+}
+
+nonempty_string_newtype! {
+    /// Identifier for one approval decision, as the approval wire
+    /// payloads name it.
+    DecisionId
+}
+
+nonempty_string_newtype! {
+    /// Identifier for the model a call commits against, as the
+    /// provider's own spelling names it.
+    ModelId
 }
 
 /// What an observer's subscription does to the live run's lifetime.
@@ -198,6 +218,217 @@ impl std::fmt::Display for CancelCause {
     }
 }
 
+/// A consumed input position beyond the observed cut: a selection that
+/// states evidence the run had not observed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputPastCut {
+    input: SequenceNumber,
+    cut: SequenceNumber,
+}
+
+impl InputPastCut {
+    /// The consumed position beyond the cut.
+    pub fn input(&self) -> SequenceNumber {
+        self.input
+    }
+
+    /// The observed cut the position exceeded.
+    pub fn cut(&self) -> SequenceNumber {
+        self.cut
+    }
+}
+
+impl std::fmt::Display for InputPastCut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "input {} is past the observed cut {}",
+            self.input, self.cut
+        )
+    }
+}
+
+impl std::error::Error for InputPastCut {}
+
+/// Provider settings given as something other than a JSON object: a
+/// scalar or null is never a call's effective settings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConfigNotAnObject {
+    value: serde_json::Value,
+}
+
+impl ConfigNotAnObject {
+    /// The settings value that was not an object.
+    pub fn value(&self) -> &serde_json::Value {
+        &self.value
+    }
+}
+
+impl std::fmt::Display for ConfigNotAnObject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "config {} is not an object", self.value)
+    }
+}
+
+impl std::error::Error for ConfigNotAnObject {}
+
+/// The effective provider settings one model call commits against, as
+/// a JSON object.
+#[derive(Clone, Debug, Serialize)]
+#[serde(transparent)]
+pub struct ModelCallConfig(serde_json::Value);
+
+impl ModelCallConfig {
+    /// The settings the call commits against.
+    fn as_value(&self) -> &serde_json::Value {
+        &self.0
+    }
+
+    /// One call's effective settings. Anything but a JSON object is
+    /// refused: a scalar or null is never a call's effective settings.
+    pub fn new(value: serde_json::Value) -> Result<Self, ConfigNotAnObject> {
+        if !value.is_object() {
+            return Err(ConfigNotAnObject { value });
+        }
+        Ok(Self(value))
+    }
+}
+
+/// One committed model-call selection: which attempt, under which model
+/// and settings, over which session positions, committing against the
+/// observed cut. Every consumed input sits at or before that cut; a fact
+/// of this type never states evidence the run had not observed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(try_from = "ModelCallSelectedWire")]
+pub struct ModelCallSelected {
+    attempt: AttemptId,
+    model: ModelId,
+    config: ModelCallConfig,
+    inputs: Vec<SequenceNumber>,
+    context_cut: SequenceNumber,
+}
+
+/// The fact's wire shape: every field as it serializes. The newtype
+/// fields refuse a blank at the mirror; the settings shape and the
+/// consumed-inputs cut are the validating conversion's.
+#[derive(Deserialize)]
+struct ModelCallSelectedWire {
+    attempt: AttemptId,
+    model: ModelId,
+    config: serde_json::Value,
+    inputs: Vec<SequenceNumber>,
+    context_cut: SequenceNumber,
+}
+
+/// Why a stored fact does not decode as a selection: its settings are
+/// not an object, or it consumes a position past its stated cut.
+#[derive(Debug, Clone, PartialEq)]
+enum InvalidModelCallSelected {
+    ConfigNotAnObject(ConfigNotAnObject),
+    InputPastCut(InputPastCut),
+}
+
+impl std::fmt::Display for InvalidModelCallSelected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ConfigNotAnObject(err) => err.fmt(f),
+            Self::InputPastCut(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for InvalidModelCallSelected {}
+
+impl TryFrom<ModelCallSelectedWire> for ModelCallSelected {
+    type Error = InvalidModelCallSelected;
+
+    /// A stored fact that violates either constraint is undecodable,
+    /// never read back as a selection: the settings run the snapshot's
+    /// constructor and the inputs the selection's, so both refusals
+    /// fail the event's decode.
+    fn try_from(unchecked: ModelCallSelectedWire) -> Result<Self, Self::Error> {
+        let config = ModelCallConfig::new(unchecked.config)
+            .map_err(InvalidModelCallSelected::ConfigNotAnObject)?;
+        Self::new(
+            unchecked.attempt,
+            unchecked.model,
+            config,
+            unchecked.inputs,
+            unchecked.context_cut,
+        )
+        .map_err(InvalidModelCallSelected::InputPastCut)
+    }
+}
+
+impl ModelCallSelected {
+    /// The attempt this selection committed.
+    pub fn attempt(&self) -> &AttemptId {
+        &self.attempt
+    }
+
+    /// The model the call commits against.
+    pub fn model(&self) -> &str {
+        self.model.as_str()
+    }
+
+    /// The call's effective provider settings: a JSON object.
+    pub fn config(&self) -> &serde_json::Value {
+        self.config.as_value()
+    }
+
+    /// The session positions of the inputs the call consumes.
+    pub fn inputs(&self) -> &[SequenceNumber] {
+        &self.inputs
+    }
+
+    /// The newest session position the call commits against.
+    pub fn context_cut(&self) -> SequenceNumber {
+        self.context_cut
+    }
+
+    /// One committed model-call selection. The cut is the session's
+    /// observed head at commit, so a consumed position beyond it is
+    /// refused: the call cannot commit against evidence it has not
+    /// observed. Whether that cut still matches the session's head at
+    /// dispatch time is the dispatcher's comparison, not this
+    /// constructor's.
+    pub fn new(
+        attempt: AttemptId,
+        model: ModelId,
+        config: ModelCallConfig,
+        inputs: Vec<SequenceNumber>,
+        context_cut: SequenceNumber,
+    ) -> Result<Self, InputPastCut> {
+        if let Some(input) = inputs.iter().copied().find(|&input| input > context_cut) {
+            return Err(InputPastCut {
+                input,
+                cut: context_cut,
+            });
+        }
+        Ok(Self {
+            attempt,
+            model,
+            config,
+            inputs,
+            context_cut,
+        })
+    }
+}
+
+/// What authorizes one tool call's execution.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "authority", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ToolCallAuthority {
+    /// The call matched no approval gate.
+    Ungated,
+    /// The approval decision that released the call.
+    Approval { decision_id: DecisionId },
+    /// A value this version of the crate does not know.
+    #[serde(other, skip_serializing)]
+    Unknown,
+}
+
 /// What happened to a session's run, or to the session itself, as distinct
 /// from what its agent did.
 ///
@@ -240,6 +471,18 @@ pub enum LifecycleEvent {
 
     LivenessDecided {
         policy: LivenessPolicy,
+    },
+
+    /// The run selected one model call to make: which attempt, under which
+    /// model and settings, over which context.
+    ModelCallSelected(ModelCallSelected),
+
+    /// The run committed one tool call to execute, naming what authorizes
+    /// it.
+    ToolCallAuthorized {
+        tool_call_id: ToolCallId,
+        #[serde(flatten)]
+        authority: ToolCallAuthority,
     },
 
     /// The run stopped resumable.
