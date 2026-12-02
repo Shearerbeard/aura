@@ -6,15 +6,16 @@ cutover contract and P75's journal audit; this note maps every added type,
 field and variant to the matrix row and contract rule that required it, and
 records what the surface deliberately does not declare.
 
-**Status:** skeleton, declarations only, plus the Gate A repair round's
-validation bodies (the sanctioned repairs below). No emitter, dispatcher,
+**Status:** skeleton, declarations only, plus the sanctioned validation
+bodies from its repair rounds (enumerated below). No emitter, dispatcher,
 fold or config wiring reads this surface yet; P79 owns the first tests
 against it and P82 fills the loop behind the mode flag.
 
 ## The surface
 
 - `crates/aura-events/src/run.rs` — `AttemptId`, `DecisionId`,
-  `ToolCallAuthority`, the `ModelCallSelected` payload struct, and the two
+  `ModelId`, `ToolCallAuthority`, the `ModelCallSelected` payload
+  struct with its `ModelCallConfig` settings snapshot, and the two
   `LifecycleEvent` facts `ModelCallSelected` and `ToolCallAuthorized`.
 - `crates/aura-config/src/agent_loop.rs` — `AgentLoopMode`, the runtime-mode
   flag type, default off.
@@ -33,7 +34,9 @@ table gives the source phrase for each.
 | `LifecycleEvent::ModelCallSelected(ModelCallSelected)` | "Select inference attempt before provider invocation" — emission/commit gap | P76 fact table: "Which model call consumed which context … on a pre-call selection fact"; a streamed delta is not proof the selection committed. The fact in the journal is the
 commit: store commits are awaited before the selected work runs. The payload is the constrained struct below, built only through its validating constructor. |
 | `… .attempt: AttemptId` | same row | The attempt identity P76 names. A selection with no outcome is the crash window; a later selection never resolves it. |
-| `… .model` and `… .config: serde_json::Value` | same row | "The exact model/config … it commits against". The field carries no credentials (P76: deferral of authentication work "does not require storing authentication headers or credentials") — the exclusion is a property of the value, so the fill serializes the provider settings without secrets. |
+| `… .model: ModelId` (non-empty string newtype) | same row | "The exact model/config … it commits against" — the model's identity as the provider's own spelling, so a selection cannot claim an exact choice without naming one. Blank values are refused at construction, conversion and decode alike, as every non-empty newtype's are. |
+| `… .config: ModelCallConfig` (settings snapshot) | same row | "The exact model/config … it commits against" — the settings as a JSON object in the provider's own configuration vocabulary. A scalar or null is never a call's effective settings, refused by the snapshot's constructor and by the fact's decode alike. What the object carries is the emitter's credential-free projection (the seam section below), not this type's check. |
+| `ModelCallConfig::new`'s refusal (`ConfigNotAnObject`) | same row | The settings half of "the exact model/config": only a JSON object is a call's effective settings, so the snapshot refuses any other value before a fact can state it. |
 | `… .inputs: Vec<SequenceNumber>` | same row | "Consumed input IDs" — the session positions of the facts the call consumes. Durable input admission is a separate undecided fact (P75 "Submit input after run start"); positions identify today's journaled facts without waiting for it. |
 | `… .context_cut: SequenceNumber` | same row | P76: "All decisions based on one session's facts compare its exact observed head at commit." The cut is that observed head, stated on the fact. |
 | `ModelCallSelected::new`'s refusal (`InputPastCut`) | same row | P76's observed-head clause made internal: a consumed input beyond the cut is refused by the constructor and by the fact's decode alike. The unknown-fact rule quoted in the Gate A repairs below then covers any violating row a broken writer left behind; the dispatch-time head comparison belongs to the later seam, not this type. |
@@ -56,6 +59,10 @@ commit: store commits are awaited before the selected work runs. The payload is 
 | `AttemptId` | P76: "**Attempt** identity" | W20 `InferenceAttemptId`, `TurnId` |
 | `DecisionId` | P75: "Keep `DecisionId`/request identity"; the approval wire payloads' own `decision_id` field | — |
 | `AgentLoopMode::Rig` / `DecisionLoop` | The cards' "the existing single-agent path" (rig's streaming loop drives it, per the documented Rig sequential-execution assumption) vs "the **decision-driven** single-agent path" | — |
+| `ModelId` | P76: "the exact **model**/config … it commits against" — the model's identity as the provider's own spelling | — |
+| `ModelCallConfig` | P76: "the exact model/**config**"; "Exact durable input/**config** representation belongs to the later reviewed type surface" | — |
+| `ConfigNotAnObject` | The refusal register's condition style (`EmptyId`, `InvalidRunId`, `InputPastCut`): the name states the condition the snapshot's constructor checks — a value that fails it is no "the exact model/config" | — |
+| `ModelCallSelectedWire` | The repo's serde-mirror suffix, as `ApprovalOriginWire`, `AgentScopeWire`, `ApprovalOutcomeWire`, `CancelReasonWire`, `ApprovalDecisionWire` and `ItemDecisionWire` carry it: a decode-only shape takes the payload type's name plus `Wire` | — |
 
 ## Serde shape precedents
 
@@ -69,11 +76,21 @@ Every construct mirrors a shape an existing roundtrip test already proves:
   `context_cut`), with buffered `serde_json::Value` content already
   proven by `ApprovalPending.arguments`.
 - The payload's decode runs through
-  `#[serde(try_from = "UncheckedModelCallSelected")]` — the
+  `#[serde(try_from = "ModelCallSelectedWire")]` — the
   validating-decode shape of `RunId` and the non-empty newtypes, so a
   violating fact fails the event's decode, the same refusal by
   which an attach naming an empty observer does not parse; the store's
   undecodable-entry machinery keeps the raw row visible in place.
+- `ModelCallConfig` serializes transparently over its stored
+  `serde_json::Value`, so a well-formed fact's settings ride the wire
+  as the object they are — the buffered-`Value` shape
+  `ApprovalPending.arguments` already proved, byte for byte. The
+  snapshot is Serialize-only: decode validation stays at the
+  selection's `try_from` hop, which runs the snapshot's constructor
+  beside the selection's, so a non-object config fails a fact's decode
+  exactly as a position past the cut does. The hop's own refusal enum
+  is module-private — no code outside the module can hold it, the
+  mirror it converts from being private too.
 - `ToolCallAuthorized` flattens an internally tagged enum beside a plain
   field, exactly `Cancelled { cause: CancelCause, … }`; the
   tag (`authority`) collides with neither the outer `type` nor
@@ -86,6 +103,68 @@ Every construct mirrors a shape an existing roundtrip test already proves:
 
 The crate's `every_lifecycle_variant_survives_a_roundtrip` does not yet
 enumerate the two new variants — see the deferred coverage below.
+
+## Visibility and seams
+
+The loop surface's inventory, at the visibility each piece sits:
+
+- `run.rs` reaches into the crate's `nonempty_string_newtype!` /
+  `string_newtype_surface!` macros (`pub(crate)`, declared in `lib.rs`)
+  for `AttemptId`, `DecisionId` and `ModelId`, and uses `EmptyId`,
+  `SequenceNumber`, `ToolCallId` and `serde_json::Value` as they are.
+  `serde_json` is the crate's existing buffered-content dependency
+  (`ApprovalPending.arguments`); the loop surface adds none.
+- Public types: `AttemptId`, `DecisionId`, `ModelId`,
+  `ModelCallConfig` (whose constructor refuses with
+  `ConfigNotAnObject`), `ModelCallSelected` (whose constructor refuses
+  with `InputPastCut`), `ToolCallAuthority`, and the two
+  `LifecycleEvent` facts. In `aura-config`, `AgentLoopMode` is public
+  with its `FromStr`/`Display` surface; the ingress that reads it is
+  the runtime's wiring (P82's).
+- Module-private: `ModelCallSelectedWire`, the `TryFrom` hop's refusal
+  enum (`InvalidModelCallSelected`), and the snapshot's `as_value`
+  reader. No code outside the module can name or hold any of them, so
+  every refusal a caller sees arrives as the event's decode error or
+  as one of the two public refusal types.
+- Public accessors: `ModelCallSelected`'s `attempt` (`&AttemptId`),
+  `model` (`&str`, the borrowed string form), `config`
+  (`&serde_json::Value`, the borrowed JSON form), `inputs`
+  (`&[SequenceNumber]`), `context_cut` (`SequenceNumber`); the shared
+  newtype surface on `ModelId` (`new`, `non_empty`, `as_str`,
+  `into_string`, …); `InputPastCut::input`/`cut` and
+  `ConfigNotAnObject::value`. The refusal pair is read-only: no
+  caller can fabricate an `InputPastCut` with `input <= cut`, or a
+  `ConfigNotAnObject` around an object.
+
+The boundaries the surface does not cross, each with its owner:
+
+- **The dispatch-time exact-head comparison — the P82 dispatcher's.**
+  `inputs <= context_cut` proves a local relation inside the fact.
+  Whether the cut still equals the session's observed head when the
+  selected work runs is the dispatcher's comparison (P76: "All
+  decisions based on one session's facts compare its exact observed
+  head at commit"), never this type's.
+- **HITL decision verification — the P82 dispatcher's.** The wire
+  `DecisionId` accepts any nonblank string; the domain
+  `aura::hitl::DecisionId` is a UUID. The dispatcher parses the
+  decision and verifies it against the call through HITL; a recorded
+  binding never becomes the verification ("a replayed `Approved`
+  payload alone must not authorize a tool effect").
+- **Unknown authority never authorizes execution — the P82
+  dispatcher's refusal.** An `Unknown` authority reads and stays
+  visible on the stream; the dispatcher runs no work it names, and
+  recovery holds the affected decision until the unknown evidence
+  resolves.
+- **Commit-before-effects — the P80 publication seam's rule.** The
+  fact proves its store commit was awaited, not that the selected
+  work ran; the publication seam owns the awaited commit ahead of
+  any effect.
+- **The credential-free projection — the P82 emitter's.**
+  `ModelCallConfig` checks the settings' shape (a JSON object) and
+  nothing else. Whether the object carries credentials is decided
+  where the value is produced: the emitter serializes the provider
+  settings without secrets (P76: the deferral of authentication work
+  "does not require storing authentication headers or credentials").
 
 ## Gate A repairs (2026-12-01)
 
@@ -181,7 +260,11 @@ a seam:
   these, 2026-12-01, as an explicit exception to the typed-holes holing
   rule for this surface;
 - the newtype surface;
-- the Gate A repairs' validation bodies above.
+- the Gate A repairs' validation bodies above;
+- the second repair round's constraint bodies (the codex audit's
+  model-identity, settings-shape, mirror-naming and refusal-closure
+  findings, `.review/p78/codex-audit.md`, sanctioned by the owner's
+  dispatch, 2026-12-02).
 
 ## Re-derived estimate
 
@@ -205,3 +288,7 @@ commit: the `DecisionId` newtype beside the `InputPastCut` refusal, and
 the constrained `ModelCallSelected` payload with its unchecked decode
 shape and accessors. The record's own rows above grow with the rulings
 and the precedent notes the redesign changed.
+
+The second repair round grows `run.rs` by a net +85 lines covering
+the four codex-audit findings; this record gains the seam section and
+the rows above.

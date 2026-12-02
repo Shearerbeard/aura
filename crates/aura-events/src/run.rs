@@ -102,6 +102,12 @@ nonempty_string_newtype! {
     DecisionId
 }
 
+nonempty_string_newtype! {
+    /// Identifier for the model a call commits against, as the
+    /// provider's own spelling names it.
+    ModelId
+}
+
 /// What an observer's subscription does to the live run's lifetime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -216,10 +222,20 @@ impl std::fmt::Display for CancelCause {
 /// states evidence the run had not observed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InputPastCut {
+    input: SequenceNumber,
+    cut: SequenceNumber,
+}
+
+impl InputPastCut {
     /// The consumed position beyond the cut.
-    pub input: SequenceNumber,
+    pub fn input(&self) -> SequenceNumber {
+        self.input
+    }
+
     /// The observed cut the position exceeded.
-    pub cut: SequenceNumber,
+    pub fn cut(&self) -> SequenceNumber {
+        self.cut
+    }
 }
 
 impl std::fmt::Display for InputPastCut {
@@ -234,44 +250,113 @@ impl std::fmt::Display for InputPastCut {
 
 impl std::error::Error for InputPastCut {}
 
+/// Provider settings given as something other than a JSON object: a
+/// scalar or null is never a call's effective settings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConfigNotAnObject {
+    value: serde_json::Value,
+}
+
+impl ConfigNotAnObject {
+    /// The settings value that was not an object.
+    pub fn value(&self) -> &serde_json::Value {
+        &self.value
+    }
+}
+
+impl std::fmt::Display for ConfigNotAnObject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "config {} is not an object", self.value)
+    }
+}
+
+impl std::error::Error for ConfigNotAnObject {}
+
+/// The effective provider settings one model call commits against, as
+/// a JSON object.
+#[derive(Clone, Debug, Serialize)]
+#[serde(transparent)]
+pub struct ModelCallConfig(serde_json::Value);
+
+impl ModelCallConfig {
+    /// The settings the call commits against.
+    fn as_value(&self) -> &serde_json::Value {
+        &self.0
+    }
+
+    /// One call's effective settings. Anything but a JSON object is
+    /// refused: a scalar or null is never a call's effective settings.
+    pub fn new(value: serde_json::Value) -> Result<Self, ConfigNotAnObject> {
+        if !value.is_object() {
+            return Err(ConfigNotAnObject { value });
+        }
+        Ok(Self(value))
+    }
+}
+
 /// One committed model-call selection: which attempt, under which model
 /// and settings, over which session positions, committing against the
 /// observed cut. Every consumed input sits at or before that cut; a fact
 /// of this type never states evidence the run had not observed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(try_from = "UncheckedModelCallSelected")]
+#[serde(try_from = "ModelCallSelectedWire")]
 pub struct ModelCallSelected {
     attempt: AttemptId,
-    model: String,
-    config: serde_json::Value,
+    model: ModelId,
+    config: ModelCallConfig,
     inputs: Vec<SequenceNumber>,
     context_cut: SequenceNumber,
 }
 
-/// The fact's wire shape: every field as it serializes, with the
-/// consumed-inputs invariant left unchecked.
+/// The fact's wire shape: every field as it serializes. The newtype
+/// fields refuse a blank at the mirror; the settings shape and the
+/// consumed-inputs cut are the validating conversion's.
 #[derive(Deserialize)]
-struct UncheckedModelCallSelected {
+struct ModelCallSelectedWire {
     attempt: AttemptId,
-    model: String,
+    model: ModelId,
     config: serde_json::Value,
     inputs: Vec<SequenceNumber>,
     context_cut: SequenceNumber,
 }
 
-impl TryFrom<UncheckedModelCallSelected> for ModelCallSelected {
-    type Error = InputPastCut;
+/// Why a stored fact does not decode as a selection: its settings are
+/// not an object, or it consumes a position past its stated cut.
+#[derive(Debug, Clone, PartialEq)]
+enum InvalidModelCallSelected {
+    ConfigNotAnObject(ConfigNotAnObject),
+    InputPastCut(InputPastCut),
+}
 
-    /// A stored fact that violates the invariant is undecodable, never
-    /// read back as a selection.
-    fn try_from(unchecked: UncheckedModelCallSelected) -> Result<Self, Self::Error> {
+impl std::fmt::Display for InvalidModelCallSelected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ConfigNotAnObject(err) => err.fmt(f),
+            Self::InputPastCut(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for InvalidModelCallSelected {}
+
+impl TryFrom<ModelCallSelectedWire> for ModelCallSelected {
+    type Error = InvalidModelCallSelected;
+
+    /// A stored fact that violates either constraint is undecodable,
+    /// never read back as a selection: the settings run the snapshot's
+    /// constructor and the inputs the selection's, so both refusals
+    /// fail the event's decode.
+    fn try_from(unchecked: ModelCallSelectedWire) -> Result<Self, Self::Error> {
+        let config = ModelCallConfig::new(unchecked.config)
+            .map_err(InvalidModelCallSelected::ConfigNotAnObject)?;
         Self::new(
             unchecked.attempt,
             unchecked.model,
-            unchecked.config,
+            config,
             unchecked.inputs,
             unchecked.context_cut,
         )
+        .map_err(InvalidModelCallSelected::InputPastCut)
     }
 }
 
@@ -283,12 +368,12 @@ impl ModelCallSelected {
 
     /// The model the call commits against.
     pub fn model(&self) -> &str {
-        &self.model
+        self.model.as_str()
     }
 
-    /// The call's effective provider settings, carrying no credentials.
+    /// The call's effective provider settings: a JSON object.
     pub fn config(&self) -> &serde_json::Value {
-        &self.config
+        self.config.as_value()
     }
 
     /// The session positions of the inputs the call consumes.
@@ -309,8 +394,8 @@ impl ModelCallSelected {
     /// constructor's.
     pub fn new(
         attempt: AttemptId,
-        model: String,
-        config: serde_json::Value,
+        model: ModelId,
+        config: ModelCallConfig,
         inputs: Vec<SequenceNumber>,
         context_cut: SequenceNumber,
     ) -> Result<Self, InputPastCut> {
